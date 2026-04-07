@@ -1,0 +1,265 @@
+<?php
+/**
+ * Telegram Sticker Pack Cloner Bot
+ * Reply to any sticker with /copy – clones the whole pack.
+ * Supports static, animated (TGS), and video (WEBM) stickers.
+ * Requires standard PHP hosting with cURL and file write permissions.
+ */
+
+// =================== CONFIGURATION ===================
+define('BOT_TOKEN', '8648045773:AAFT0RHMKc1nPSC_AP3H9OVXOlPeTib01y8');   // From @BotFather
+define('OWNER_ID', 7427112034);                // Your Telegram user ID (or 0 to allow everyone)
+// =====================================================
+
+define('API_URL', 'https://api.telegram.org/bot' . BOT_TOKEN . '/');
+
+// Read incoming webhook update
+$update = json_decode(file_get_contents('php://input'), true);
+if (!$update) exit;
+
+if (isset($update['message'])) {
+    processMessage($update['message']);
+}
+
+/**
+ * Handle incoming messages
+ */
+function processMessage($message) {
+    $chatId = $message['chat']['id'];
+    $userId = $message['from']['id'];
+    $text = trim($message['text'] ?? '');
+    $replyTo = $message['reply_to_message'] ?? null;
+
+    // /start command
+    if ($text === '/start') {
+        sendMessage($chatId, "👋 Send me any sticker and reply with /copy\nI will clone the entire sticker pack for you!");
+        return;
+    }
+
+    // /copy command (must reply to a sticker)
+    if (($text === '/copy' || $text === '/clone') && $replyTo && isset($replyTo['sticker'])) {
+        // Optional owner restriction
+        if (OWNER_ID != 0 && $userId != OWNER_ID) {
+            sendMessage($chatId, "⛔ Only the bot owner can use this command.");
+            return;
+        }
+
+        $sticker = $replyTo['sticker'];
+        $originalSetName = $sticker['set_name'] ?? null;
+        if (!$originalSetName) {
+            sendMessage($chatId, "❌ This sticker does not belong to a pack.");
+            return;
+        }
+
+        sendMessage($chatId, "⏳ Cloning pack `$originalSetName` ... This may take 20-60 seconds.");
+
+        // 1. Get full original sticker set
+        $stickerSet = getStickerSet($originalSetName);
+        if (!$stickerSet || empty($stickerSet['stickers'])) {
+            sendMessage($chatId, "❌ Failed to fetch the sticker pack.");
+            return;
+        }
+
+        // 2. Get bot's own username (required for pack name suffix)
+        $botUser = getMe();
+        if (!$botUser || !isset($botUser['username'])) {
+            sendMessage($chatId, "❌ Cannot fetch bot username. Check your token.");
+            return;
+        }
+        $botUsername = $botUser['username'];
+
+        $stickers = $stickerSet['stickers'];
+        $originalTitle = $stickerSet['title'];
+
+        // 3. Generate a unique new pack name (must end with _by_<botusername>)
+        $baseName = "clone_" . time() . "_by_" . $botUsername;
+        // Ensure max length 64 characters
+        if (strlen($baseName) > 64) $baseName = substr($baseName, 0, 64);
+        $newPackName = $baseName;
+        $newTitle = $originalTitle . " (Clone)";
+
+        // 4. Download first sticker file
+        $first = $stickers[0];
+        $firstFileData = downloadFile($first['file_id']);
+        if (!$firstFileData) {
+            sendMessage($chatId, "❌ Failed to download the first sticker.");
+            return;
+        }
+
+        $stickerType = getStickerType($first);
+        $emoji = $first['emoji'] ?? '🤔';
+
+        // 5. Create new sticker set using the downloaded file
+        $created = createStickerSet($newPackName, $newTitle, $firstFileData, $emoji, $stickerType, $userId);
+        if (!$created) {
+            sendMessage($chatId, "❌ Failed to create new pack. Error: " . getLastApiError());
+            return;
+        }
+
+        // 6. Add the remaining stickers
+        $added = 1;
+        for ($i = 1; $i < count($stickers); $i++) {
+            $s = $stickers[$i];
+            $fileData = downloadFile($s['file_id']);
+            if ($fileData) {
+                $ok = addStickerToSet($newPackName, $fileData, $s['emoji'] ?? '🤔', getStickerType($s), $userId);
+                if ($ok) $added++;
+            }
+            // Small delay to avoid hitting rate limits
+            usleep(200000); // 0.2 sec
+        }
+
+        $packLink = "https://t.me/addstickers/$newPackName";
+        sendMessage($chatId, "✅ Successfully cloned **$added** out of " . count($stickers) . " stickers!\nYour new pack: $packLink");
+        return;
+    }
+
+    // If /copy used without replying to a sticker
+    if ($text === '/copy' || $text === '/clone') {
+        sendMessage($chatId, "❌ Please reply to a sticker with /copy");
+    }
+}
+
+/**
+ * Download a sticker file using its file_id
+ * Returns raw file data or false on failure
+ */
+function downloadFile($fileId) {
+    // Get file path from Telegram
+    $fileInfo = sendRequest('getFile', ['file_id' => $fileId]);
+    if (!$fileInfo || !isset($fileInfo['file_path'])) return false;
+
+    $fileUrl = "https://api.telegram.org/file/bot" . BOT_TOKEN . "/" . $fileInfo['file_path'];
+    $ch = curl_init($fileUrl);
+    curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+    curl_setopt($ch, CURLOPT_FOLLOWLOCATION, true);
+    curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
+    $data = curl_exec($ch);
+    $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    curl_close($ch);
+
+    return ($httpCode == 200 && $data) ? $data : false;
+}
+
+/**
+ * Create a new sticker set (first sticker)
+ * Uses multipart/form-data to upload the file
+ */
+function createStickerSet($name, $title, $fileData, $emoji, $stickerType, $userId) {
+    $tmpFile = tempnam(sys_get_temp_dir(), 'sticker_');
+    if ($tmpFile === false) return false;
+    file_put_contents($tmpFile, $fileData);
+
+    $extension = ($stickerType == 'animated') ? 'tgs' : (($stickerType == 'video') ? 'webm' : 'webp');
+    $mimeType = ($stickerType == 'animated') ? 'application/x-tgsticker' : (($stickerType == 'video') ? 'video/webm' : 'image/webp');
+
+    $postFields = [
+        'user_id' => $userId,
+        'name' => $name,
+        'title' => $title,
+        'emojis' => $emoji,
+        'sticker_format' => $stickerType,
+        'sticker' => new CURLFile($tmpFile, $mimeType, 'sticker.' . $extension)
+    ];
+
+    $result = sendMultipart('createNewStickerSet', $postFields);
+    unlink($tmpFile);
+    return $result;
+}
+
+/**
+ * Add a sticker to an existing set
+ */
+function addStickerToSet($name, $fileData, $emoji, $stickerType, $userId) {
+    $tmpFile = tempnam(sys_get_temp_dir(), 'sticker_');
+    if ($tmpFile === false) return false;
+    file_put_contents($tmpFile, $fileData);
+
+    $extension = ($stickerType == 'animated') ? 'tgs' : (($stickerType == 'video') ? 'webm' : 'webp');
+    $mimeType = ($stickerType == 'animated') ? 'application/x-tgsticker' : (($stickerType == 'video') ? 'video/webm' : 'image/webp');
+
+    $postFields = [
+        'user_id' => $userId,
+        'name' => $name,
+        'emojis' => $emoji,
+        'sticker_format' => $stickerType,
+        'sticker' => new CURLFile($tmpFile, $mimeType, 'sticker.' . $extension)
+    ];
+
+    $result = sendMultipart('addStickerToSet', $postFields);
+    unlink($tmpFile);
+    return $result;
+}
+
+/**
+ * Send a multipart POST request to Telegram API (for file uploads)
+ */
+function sendMultipart($method, $postFields) {
+    $ch = curl_init(API_URL . $method);
+    curl_setopt($ch, CURLOPT_POST, true);
+    curl_setopt($ch, CURLOPT_POSTFIELDS, $postFields);
+    curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+    curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
+    $response = curl_exec($ch);
+    $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    curl_close($ch);
+
+    if ($httpCode == 200) {
+        $json = json_decode($response, true);
+        return ($json && $json['ok']) ? true : false;
+    }
+    return false;
+}
+
+/**
+ * Send a regular POST request (no file upload)
+ */
+function sendRequest($method, $data) {
+    $ch = curl_init(API_URL . $method);
+    curl_setopt($ch, CURLOPT_POST, true);
+    curl_setopt($ch, CURLOPT_POSTFIELDS, $data);
+    curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+    curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
+    $response = curl_exec($ch);
+    curl_close($ch);
+    $json = json_decode($response, true);
+    return ($json && $json['ok']) ? $json['result'] : false;
+}
+
+/**
+ * Send a text message to a chat
+ */
+function sendMessage($chatId, $text) {
+    return sendRequest('sendMessage', ['chat_id' => $chatId, 'text' => $text]);
+}
+
+/**
+ * Get bot information (to retrieve username)
+ */
+function getMe() {
+    return sendRequest('getMe', []);
+}
+
+/**
+ * Get full sticker set info
+ */
+function getStickerSet($name) {
+    return sendRequest('getStickerSet', ['name' => $name]);
+}
+
+/**
+ * Determine sticker type: 'static', 'animated', or 'video'
+ */
+function getStickerType($sticker) {
+    if (!empty($sticker['is_animated'])) return 'animated';
+    if (!empty($sticker['is_video'])) return 'video';
+    return 'static';
+}
+
+/**
+ * Return last API error (simplified)
+ */
+function getLastApiError() {
+    return 'Check PHP error log or enable curl error reporting.';
+}
+?>
